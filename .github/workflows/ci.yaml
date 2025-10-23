@@ -1,0 +1,203 @@
+name: ci ondemand build
+
+on:
+    workflow_dispatch:
+        inputs:
+          environment:
+            description: 'Select the environment to deploy'
+            required: true
+            default: 'dev'
+            type: choice
+            options:
+              - dev
+              - test
+env:
+  WIZ_POLICY: Default vulnerabilities policy
+  WIZ_ENV: fedramp
+  
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  ci-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Setup Java and Checkout
+        uses: ./.github/actions/setup-java-checkout
+      - name: Cache Maven packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+      - name: Build with Maven
+        run: mvn -B clean install -DskipTests --file pom.xml
+      - name: Run Unit Tests
+        run: mvn test
+      - name: Run Jacoco Report
+        run: mvn jacoco:report
+      - name: Upload Jacoco Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::298367967945:role/GitHubActionsTerraformAdminRole
+          aws-region: us-east-1
+          
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        shell: pwsh
+        run: |
+            $IMAGE_NAME = "checklist:latest"
+            Add-Content -Path $env:GITHUB_ENV -Value "IMAGE_NAME=$IMAGE_NAME"
+            Write-Host "Prepared IMAGE_NAME=$IMAGE_NAME (will build)"
+            docker build -t $IMAGE_NAME .
+            docker tag $IMAGE_NAME 298367967945.dkr.ecr.us-east-1.amazonaws.com/devsecops-repo/$IMAGE_NAME
+            docker push 298367967945.dkr.ecr.us-east-1.amazonaws.com/devsecops-repo/$IMAGE_NAME
+      - name: ⬇️ Download Wiz CLI
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'wizcli'
+          Invoke-WebRequest -Uri 'https://downloads.wiz.io/wizcli/latest/wizcli-linux-amd64' -OutFile $out
+          chmod +x $out
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE | ForEach-Object { Write-Host $_.Name }
+      - name: 🔒 Wiz Auth & Image Scan (local image)
+        working-directory: ${{ env.DOCKER_BUILD_PATH }}
+        shell: pwsh
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          WIZ_POLICY: ${{ env.WIZ_POLICY }}
+          WIZ_ENV: ${{ env.WIZ_ENV }}
+          WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+          WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+        run: |
+          $wiz = Join-Path $env:GITHUB_WORKSPACE 'wizcli'
+          & $wiz --version || Write-Host 'wizcli --version failed'
+          Write-Host 'Authenticating to Wiz...'
+          & $wiz auth --id $env:WIZ_CLIENT_ID --secret $env:WIZ_CLIENT_SECRET
+          Write-Host "Running scan for $env:IMAGE_NAME"
+          # prefer JSON output into file and capture any log output by redirecting stdout/stderr
+          $stdoutFile = Join-Path $env:GITHUB_WORKSPACE 'wiz-scan-output.json'
+          $stderrFile = Join-Path $env:GITHUB_WORKSPACE 'wiz-scan-output.log'
+          & $wiz docker scan --image $env:IMAGE_NAME --policy $env:WIZ_POLICY --format json > $stdoutFile 2> $stderrFile
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host 'wizcli scan finished with non-zero exit code. Check wiz-scan-output.log for details.'
+          } else {
+            Write-Host 'wizcli scan finished successfully. JSON written to wiz-scan-output.json.'
+          }
+          ls -la "$env:GITHUB_WORKSPACE"
+          
+          $stdoutFile2 = Join-Path $env:GITHUB_WORKSPACE 'wiz-iac-output.json'
+          $stderrFile2 = Join-Path $env:GITHUB_WORKSPACE 'wiz-iac-output.log'
+          
+          & $wiz iac scan --path $env:GITHUB_WORKSPACE --format json > $stdoutFile2 2> $stderrFile2
+      - name: 📄 Wiz Scan Summary
+        if: always()
+        shell: pwsh
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### 🔍 Wiz Scan for image: $env:IMAGE_NAME"
+      - name: 🗂️ Publish Wiz Scan Output + Summary
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+          $critical = 0; $high = 0; $medium = 0; $low = 0; $total = 0; $info = 0
+          $jsonPath = Join-Path $env:GITHUB_WORKSPACE 'wiz-scan-output.json'
+          $countsPath = Join-Path $env:GITHUB_WORKSPACE 'wiz-scan-counts.json'
+          $logPath = Join-Path $env:GITHUB_WORKSPACE 'wiz-scan-output.log'
+          if (Test-Path $jsonPath) {
+            $raw = Get-Content -Raw -Path $jsonPath
+            try {
+              $json = $raw | ConvertFrom-Json -ErrorAction Stop
+              if ($json.result -and $json.result.analytics -and $null -ne $json.result.analytics.vulnerabilities) {
+                $info = ($json.result.analytics.vulnerabilities.infoCount -as [int]) -or 0
+                $low = ($json.result.analytics.vulnerabilities.lowCount -as [int]) -or 0
+                $medium = ($json.result.analytics.vulnerabilities.mediumCount -as [int]) -or 0
+                $high = ($json.result.analytics.vulnerabilities.highCount -as [int]) -or 0
+                $critical = ($json.result.analytics.vulnerabilities.criticalCount -as [int]) -or 0
+                $total = ($json.result.analytics.vulnerabilities.totalCount -as [int]) -or ($critical + $high + $medium + $low + $info)
+              }
+              # Persist counts for downstream steps
+              @{ info = $info; critical = $critical; high = $high; medium = $medium; low = $low; total = $total } | ConvertTo-Json | Out-File -FilePath $countsPath -Encoding utf8
+              # Export counts as environment variables for downstream steps
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_INFO=$info"
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_CRITICAL=$critical"
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_HIGH=$high"
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_MEDIUM=$medium"
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_LOW=$low"
+              Add-Content -Path $env:GITHUB_ENV -Value "WIZ_TOTAL=$total"
+              $wizUrl = $json.reportUrl
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### 🔗 Wiz report"
+              if ($wizUrl) {
+                try { $decoded = [System.Net.WebUtility]::UrlDecode($wizUrl) } catch { $decoded = $wizUrl }
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "[Open in Wiz]($wizUrl)"
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$decoded"
+              } else {
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "No wiz.io report URL found in JSON output."
+              }
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**Findings summary:** Critical: $critical, High: $high, Medium: $medium, Low: $low, Total: $total"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### 📎 Wiz Scan (excerpt)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```json'
+              $lines = $raw -split "`n"
+              $lines[0..([math]::Min(199,$lines.Length-1))] | ForEach-Object { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $_ }
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            } catch {
+              Write-Host "Failed to parse JSON cleanly: $_"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Failed to parse Wiz JSON output. Uploaded raw files (wiz-scan-output.json, wiz-scan-output.log) for inspection."
+            }
+          } else {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "No scan output file found."
+          }
+      - name: 📦 Upload Wiz scan JSON output
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiz-scan-output-json
+          path: wiz-scan-output.json
+
+      - name: 📦 Upload Wiz scan stderr log
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiz-scan-output-log
+          path: wiz-scan-output.log
+
+      - name: 📦 Upload Wiz scan counts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiz-scan-counts
+          path: wiz-scan-counts.json
+
+      - name: 📦 Upload Wiz iac json output
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiz-iac-output-json
+          path: wiz-iac-output.json
+
+      - name: 📦 Upload Wiz iac log output
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiz-iac-output-log
+          path: wiz-iac-output.log
+
+
+      - name: ⚖️ Fail on High/Critical findings
+        if: ${{ github.event.inputs.fail_on_high_critical == 'true' }}
+        shell: pwsh
+        run: |
+          Write-Host "Findings summary: Critical=$env:WIZ_CRITICAL, High=$env:WIZ_HIGH, Medium=$env:WIZ_MEDIUM, Low=$env:WIZ_LOW, Total=$env:WIZ_TOTAL"
+          if (($env:WIZ_CRITICAL + $env:WIZ_HIGH) -gt 0) {
+            Write-Error "Failing because fail_on_high_critical is true and detected Critical/High findings (Critical=$env:WIZ_CRITICAL, High=$env:WIZ_HIGH)."
+            exit 1
+          } else {
+            Write-Host 'No Critical/High findings detected.'
+          }

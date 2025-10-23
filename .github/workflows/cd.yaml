@@ -1,0 +1,66 @@
+name: CD ondemand delivery
+
+on:
+    workflow_dispatch:
+        inputs:
+          environment:
+            description: 'Select the environment to deploy'
+            required: true
+            default: 'dev'
+            type: choice
+            options:
+              - dev
+              - test
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: 'deploy'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::298367967945:role/GitHubActionsTerraformAdminRole
+          aws-region: us-east-1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.0
+      
+  
+      #Run Terraform for infra modules
+      - name: Terraform Init (infra)
+        run: terraform init 
+        working-directory: infra
+      
+      - name: Terraform Format Check (infra)
+        run: terraform fmt
+        working-directory: infra
+
+      - name: Terraform Validate (infra)
+        run: terraform validate
+        working-directory: infra
+
+      - name: Terraform Plan (infra)
+        run: terraform plan
+        working-directory: infra
+
+      - name: Terraform Apply (infra)
+        env:
+          TF_VAR_db_url: ${{ vars.TF_VAR_db_url }}
+          TF_VAR_db_user: ${{ vars.TF_VAR_db_user }}
+          TF_VAR_db_password: ${{ vars.TF_VAR_db_password }}
+        if: github.ref == 'refs/heads/main'
+        run: terraform apply -auto-approve
+        working-directory: infra
+
+     
