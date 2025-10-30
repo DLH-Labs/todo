@@ -1,0 +1,22 @@
+{
+ "employees": [
+   {
+     "id": "EMP-0001",
+     "name": "John Doe",
+     "email": "john.doe@gmail.com",
+     "phone": "443-443-4510",
+     "ssn": "457-55-5462",
+     "address": "1234 Example Lane, Faketown, FK 00000",
+     "notes": "This is synthetic/test data only — do not use real PII."
+   },
+   {
+     "id": "EMP-0002",
+     "name": "Jane Roe",
+     "email": "jane.roe@gmail.com",
+     "phone": "443-443-4431",
+     "ssn": "219-09-9999",
+     "address": "5678 Sample Ave, Mockcity, MC 11111",
+     "notes": "Synthetic/test data only."
+   }
+ ]
+}
