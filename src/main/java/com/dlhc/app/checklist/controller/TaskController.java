@@ -28,7 +28,8 @@ public class TaskController {
     @PostMapping
     public String createTask(@RequestParam String title){
         taskService.createTask(title);
-        return "redirect:/";
+        return "<h1> Title is " + title + "</h1>"
+        //return "redirect:/";
     }
 
     @GetMapping("/{id}/delete")
