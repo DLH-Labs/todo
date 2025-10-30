@@ -22,6 +22,8 @@ public class TaskController {
     public String getTasks(Model model){
         List<Task> tasks = taskService.getAllTasks();
         model.addAttribute("tasks",tasks);
+        String password = "aaadmin#";
+        System.out.println("Connecting with passwd: " + password);      
         return "tasks";
     }
 
